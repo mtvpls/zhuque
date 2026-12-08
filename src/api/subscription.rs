@@ -44,7 +44,12 @@ pub async fn create_subscription(
         .await
         .map_err(|e| {
             let message = e.to_string();
-            let status = if message.contains("已存在") || message.contains("不支持") || message.contains("必须") || message.contains("保存路径") {
+            let status = if message.contains("已存在")
+                || message.contains("不支持")
+                || message.contains("必须")
+                || message.contains("保存路径")
+                || message.starts_with("Git 认证")
+            {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -71,7 +76,11 @@ pub async fn update_subscription(
         .await
         .map_err(|e| {
             let message = e.to_string();
-            let status = if message.contains("不支持") || message.contains("必须") || message.contains("保存路径") {
+            let status = if message.contains("不支持")
+                || message.contains("必须")
+                || message.contains("保存路径")
+                || message.starts_with("Git 认证")
+            {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR

@@ -1,3 +1,4 @@
+use super::git_subscription::{GitCredentials, GitRemote};
 use crate::models::{CreateSubscription, DependenceType, Subscription, UpdateSubscription};
 use crate::services::DependenceService;
 use anyhow::Result;
@@ -75,7 +76,7 @@ impl SubscriptionService {
     pub async fn list(&self) -> Result<Vec<Subscription>> {
         let pool = self.db_pool.read().await;
         Ok(sqlx::query_as::<_, Subscription>(
-            "SELECT id, name, url, subscription_type, branch, save_path, auto_resolve_dependencies, schedule, enabled, last_run_time, last_run_status, last_run_log, created_at, updated_at FROM subscriptions ORDER BY created_at DESC",
+            "SELECT id, name, url, subscription_type, branch, save_path, git_auth_method, git_username, auto_resolve_dependencies, schedule, enabled, last_run_time, last_run_status, last_run_log, created_at, updated_at FROM subscriptions ORDER BY created_at DESC",
         )
         .fetch_all(&*pool)
         .await?)
@@ -83,7 +84,7 @@ impl SubscriptionService {
 
     pub async fn get(&self, id: i64) -> Result<Option<Subscription>> {
         let pool = self.db_pool.read().await;
-        Ok(sqlx::query_as::<_, Subscription>("SELECT id, name, url, subscription_type, branch, save_path, auto_resolve_dependencies, schedule, enabled, last_run_time, last_run_status, last_run_log, created_at, updated_at FROM subscriptions WHERE id = ?")
+        Ok(sqlx::query_as::<_, Subscription>("SELECT id, name, url, subscription_type, branch, save_path, git_auth_method, git_username, auto_resolve_dependencies, schedule, enabled, last_run_time, last_run_status, last_run_log, created_at, updated_at FROM subscriptions WHERE id = ?")
             .bind(id)
             .fetch_optional(&*pool)
             .await?)
@@ -92,6 +93,8 @@ impl SubscriptionService {
     pub async fn create(&self, payload: CreateSubscription) -> Result<Subscription> {
         Self::validate_type(&payload.subscription_type)?;
         Self::validate_subscription_name(&payload.name)?;
+        let git_auth =
+            GitCredentials::resolve(&payload.subscription_type, &payload.url, payload.git_auth, None)?;
         let save_path = if payload.subscription_type == "single_file" {
             match payload.save_path.as_deref().map(str::trim).filter(|path| !path.is_empty()) {
                 Some(path) => {
@@ -108,13 +111,16 @@ impl SubscriptionService {
         let enabled = payload.enabled.unwrap_or(true);
         let pool = self.db_pool.read().await;
         let result = sqlx::query(
-            "INSERT INTO subscriptions (name, url, subscription_type, branch, save_path, auto_resolve_dependencies, schedule, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO subscriptions (name, url, subscription_type, branch, save_path, git_auth_method, git_username, git_secret, auto_resolve_dependencies, schedule, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&payload.name)
         .bind(&payload.url)
         .bind(&payload.subscription_type)
         .bind(&branch)
-.bind(&save_path)
+        .bind(&save_path)
+        .bind(git_auth.method)
+        .bind(git_auth.username)
+        .bind(git_auth.secret)
         .bind(payload.auto_resolve_dependencies)
         .bind(&payload.schedule)
         .bind(enabled)
@@ -134,8 +140,28 @@ impl SubscriptionService {
         if let Some(name) = &payload.name {
             Self::validate_subscription_name(name)?;
         }
-        let current = self.get(id).await?.ok_or_else(|| anyhow::anyhow!("订阅不存在"))?;
+        let pool = self.db_pool.read().await;
+        let mut transaction = pool.begin().await?;
+        let Some(current) =
+            sqlx::query_as::<_, Subscription>("SELECT * FROM subscriptions WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *transaction)
+                .await?
+        else {
+            return Ok(None);
+        };
         let subscription_type = payload.subscription_type.as_deref().unwrap_or(&current.subscription_type);
+        let url = payload.url.as_deref().unwrap_or(&current.url);
+        let git_auth = if payload.git_auth.is_specified()
+            || subscription_type != current.subscription_type
+            || url.trim() != current.url.trim()
+        {
+            Some(GitCredentials::resolve(
+                subscription_type, url, payload.git_auth, Some(&current),
+            )?)
+        } else {
+            None
+        };
         let requested_save_path = payload
             .save_path
             .as_deref()
@@ -162,12 +188,15 @@ impl SubscriptionService {
         if payload.subscription_type.is_some() { updates.push("subscription_type = ?"); }
         if payload.branch.is_some() { updates.push("branch = ?"); }
         if save_path.is_some() { updates.push("save_path = ?"); }
+        if git_auth.is_some() {
+            updates.extend(["git_auth_method = ?", "git_username = ?", "git_secret = ?"]);
+        }
         if payload.auto_resolve_dependencies.is_some() { updates.push("auto_resolve_dependencies = ?"); }
         if payload.schedule.is_some() { updates.push("schedule = ?"); }
         if payload.enabled.is_some() { updates.push("enabled = ?"); }
 
         if updates.is_empty() {
-            return self.get(id).await;
+            return Ok(Some(current));
         }
 
         updates.push("updated_at = CURRENT_TIMESTAMP");
@@ -178,11 +207,17 @@ impl SubscriptionService {
         if let Some(value) = payload.subscription_type { query = query.bind(value); }
         if let Some(value) = payload.branch { query = query.bind(value); }
         if let Some(value) = save_path { query = query.bind(value); }
+        if let Some(git_auth) = git_auth {
+            query = query
+                .bind(git_auth.method)
+                .bind(git_auth.username)
+                .bind(git_auth.secret);
+        }
         if let Some(value) = payload.auto_resolve_dependencies { query = query.bind(value); }
         if let Some(value) = payload.schedule { query = query.bind(value); }
         if let Some(value) = payload.enabled { query = query.bind(value); }
-        let pool = self.db_pool.read().await;
-        query.bind(id).execute(&*pool).await?;
+        query.bind(id).execute(&mut *transaction).await?;
+        transaction.commit().await?;
         drop(pool);
         self.get(id).await
     }
@@ -206,7 +241,14 @@ impl SubscriptionService {
     }
 
     pub async fn run(&self, id: i64) -> Result<()> {
-        let sub = self.get(id).await?.ok_or_else(|| anyhow::anyhow!("订阅不存在"))?;
+        let sub = {
+            let pool = self.db_pool.read().await;
+            sqlx::query_as::<_, Subscription>("SELECT * FROM subscriptions WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&*pool)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("订阅不存在"))?
+        };
         self.update_run_status(id, "running", None).await?;
         let scripts_path = self.scripts_path.clone();
         let db_pool = self.db_pool.clone();
@@ -286,6 +328,7 @@ impl SubscriptionService {
     }
 
     async fn sync_git(sub: &Subscription, scripts_path: &Path) -> std::result::Result<(PathBuf, String), (String, String)> {
+        let remote = GitRemote::new(sub).map_err(|error| (error.to_string(), String::new()))?;
         let git_path = scripts_path.join("git");
         if let Err(error) = tokio::fs::create_dir_all(&git_path).await {
             return Err((format!("创建 Git 目录失败: {}", error), String::new()));
@@ -293,20 +336,41 @@ impl SubscriptionService {
         let target = git_path.join(&sub.name);
         let mut log = String::new();
         let output = if target.join(".git").exists() {
-            log.push_str(&format!("Pulling updates from {}...\n", sub.url));
-            Self::git_command(&["-C", target.to_str().unwrap_or_default(), "pull"]).await
+            if remote.authenticated() {
+                log.push_str("正在更新 Git 仓库...\n");
+            } else {
+                log.push_str(&format!("Pulling updates from {}...\n", sub.url));
+            }
+            remote.pull(&target, &sub.branch).await
         } else {
-            log.push_str(&format!("Cloning repository from {}...\n", sub.url));
-            Self::git_command(&[
-                "clone", "--depth=1", "--branch", &sub.branch, &sub.url, target.to_str().unwrap_or_default(),
-            ]).await
+            if remote.authenticated() {
+                log.push_str("正在克隆 Git 仓库...\n");
+            } else {
+                log.push_str(&format!("Cloning repository from {}...\n", sub.url));
+            }
+            remote.clone_into(&target, &sub.branch).await
         };
-        let (success, output_text) = match output {
-            Ok(output) => (output.status.success(), format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))),
-            Err(error) => return Err((error.to_string(), log)),
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let message = format!("执行 Git 命令失败: {}", error);
+                log.push_str(&message);
+                return Err((message, log));
+            }
         };
-        log.push_str(&output_text);
-        if success {
+        if remote.authenticated() {
+            if output.status.success() {
+                log.push_str("Git 拉取成功\n");
+                return Ok((target, log));
+            }
+            let message = remote.failure_message(&output);
+            log.push_str(message);
+            return Err((message.to_owned(), log));
+        }
+
+        log.push_str(&String::from_utf8_lossy(&output.stdout));
+        log.push_str(&String::from_utf8_lossy(&output.stderr));
+        if output.status.success() {
             return Ok((target, log));
         }
 
@@ -316,7 +380,7 @@ impl SubscriptionService {
                 "-C", target.to_str().unwrap_or_default(), "reset", "--hard", &format!("origin/{}", sub.branch),
             ]).await;
             if reset.map(|output| output.status.success()).unwrap_or(false) {
-                if let Ok(retry) = Self::git_command(&["-C", target.to_str().unwrap_or_default(), "pull"]).await {
+                if let Ok(retry) = remote.pull(&target, &sub.branch).await {
                     log.push_str(&format!("{}{}", String::from_utf8_lossy(&retry.stdout), String::from_utf8_lossy(&retry.stderr)));
                     if retry.status.success() {
                         return Ok((target, log));
@@ -327,9 +391,7 @@ impl SubscriptionService {
             log.push_str("\nRetry failed, cloning fresh...\n");
         }
 
-        let clone = Self::git_command(&[
-            "clone", "--depth=1", "--branch", &sub.branch, &sub.url, target.to_str().unwrap_or_default(),
-        ]).await;
+        let clone = remote.clone_into(&target, &sub.branch).await;
         match clone {
             Ok(output) => {
                 log.push_str(&format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
@@ -411,7 +473,7 @@ impl SubscriptionService {
 
     pub async fn list_enabled(&self) -> Result<Vec<Subscription>> {
         let pool = self.db_pool.read().await;
-        Ok(sqlx::query_as::<_, Subscription>("SELECT id, name, url, subscription_type, branch, save_path, auto_resolve_dependencies, schedule, enabled, last_run_time, last_run_status, last_run_log, created_at, updated_at FROM subscriptions WHERE enabled = 1")
+        Ok(sqlx::query_as::<_, Subscription>("SELECT id, name, url, subscription_type, branch, save_path, git_auth_method, git_username, auto_resolve_dependencies, schedule, enabled, last_run_time, last_run_status, last_run_log, created_at, updated_at FROM subscriptions WHERE enabled = 1")
             .fetch_all(&*pool)
             .await?)
     }

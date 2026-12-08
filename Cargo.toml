@@ -42,6 +42,7 @@ config = "0.14"
 
 # 文件操作
 walkdir = "2"
+tempfile = "3"
 
 # 压缩包处理
 zip = "2.2"

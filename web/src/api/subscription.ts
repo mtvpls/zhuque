@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { Subscription } from '@/types';
+import type { GitAuthMethod, Subscription } from '@/types';
 
 const API_BASE = '/api/subscriptions';
 
@@ -9,21 +9,15 @@ export interface CreateSubscription {
   subscription_type: 'git' | 'single_file';
   branch?: string;
   save_path?: string;
+  git_auth_method?: GitAuthMethod;
+  git_username?: string;
+  git_secret?: string;
   auto_resolve_dependencies?: boolean;
   schedule: string;
   enabled?: boolean;
 }
 
-export interface UpdateSubscription {
-  name?: string;
-  url?: string;
-  subscription_type?: 'git' | 'single_file';
-  branch?: string;
-  save_path?: string;
-  auto_resolve_dependencies?: boolean;
-  schedule?: string;
-  enabled?: boolean;
-}
+export type UpdateSubscription = Partial<CreateSubscription>;
 
 export const subscriptionApi = {
   list: async (): Promise<Subscription[]> => {

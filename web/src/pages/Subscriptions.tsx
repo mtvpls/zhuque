@@ -15,6 +15,7 @@ import {
 } from '@arco-design/web-react';
 import { IconPlus, IconPlayArrow, IconEdit, IconDelete, IconFile } from '@arco-design/web-react/icon';
 import { subscriptionApi } from '@/api/subscription';
+import type { CreateSubscription } from '@/api/subscription';
 import type { Subscription } from '@/types';
 import MobileRecordCard from '@/components/MobileRecordCard';
 
@@ -27,7 +28,7 @@ const Subscriptions: React.FC = () => {
   const [logVisible, setLogVisible] = useState(false);
   const [logContent, setLogContent] = useState('');
   const [editingSubscription, setEditingSubscription] = useState<Subscription | null>(null);
-  const [form] = Form.useForm();
+  const [form] = Form.useForm<CreateSubscription>();
   const [isMobile, setIsMobile] = useState(() => window.innerWidth <= 768);
 
   useEffect(() => {
@@ -66,6 +67,7 @@ const Subscriptions: React.FC = () => {
     form.setFieldsValue({
       subscription_type: 'git',
       branch: 'main',
+      git_auth_method: 'none',
       schedule: '0 0 * * *',
       enabled: true,
       auto_resolve_dependencies: false,
@@ -75,24 +77,42 @@ const Subscriptions: React.FC = () => {
 
   const handleEdit = (record: Subscription) => {
     setEditingSubscription(record);
+    form.resetFields();
     form.setFieldsValue({
-      ...record,
+      name: record.name,
+      url: record.url,
       subscription_type: record.subscription_type || 'git',
+      branch: record.branch,
+      save_path: record.save_path ?? '',
+      git_auth_method: record.git_auth_method ?? 'none',
+      git_username: record.git_username ?? '',
       auto_resolve_dependencies: record.auto_resolve_dependencies || false,
+      schedule: record.schedule,
+      enabled: record.enabled,
     });
     setVisible(true);
   };
 
+  const clearGitSecret = () => form.setFieldValue('git_secret', '');
+
   const handleSubmit = async () => {
     try {
-      const values = await form.validate();
+      const { git_auth_method, git_username, git_secret, ...values } = await form.validate();
+      const method = git_auth_method ?? 'none';
+      const payload = values.subscription_type === 'git' ? {
+        ...values,
+        git_auth_method: method,
+        ...(method === 'password' || method === 'token' ? { git_username: git_username ?? '' } : {}),
+        ...(method !== 'none' && git_secret?.trim() ? { git_secret } : {}),
+      } : values;
       if (editingSubscription) {
-        await subscriptionApi.update(editingSubscription.id, values);
+        await subscriptionApi.update(editingSubscription.id, payload);
         Message.success('更新成功');
       } else {
-        await subscriptionApi.create(values);
+        await subscriptionApi.create(payload);
         Message.success('创建成功');
       }
+      clearGitSecret();
       setVisible(false);
       loadSubscriptions(false);
     } catch (error: any) {
@@ -322,7 +342,10 @@ const Subscriptions: React.FC = () => {
         title={editingSubscription ? '编辑订阅' : '添加订阅'}
         visible={visible}
         onOk={handleSubmit}
-        onCancel={() => setVisible(false)}
+        onCancel={() => {
+          clearGitSecret();
+          setVisible(false);
+        }}
         autoFocus={false}
         style={{ width: '90%', maxWidth: 600 }}
       >
@@ -331,7 +354,7 @@ const Subscriptions: React.FC = () => {
             <Input placeholder="例如: 京东脚本库" />
           </FormItem>
           <FormItem label="类型" field="subscription_type" rules={[{ required: true, message: '请选择订阅类型' }]}>
-            <Select>
+            <Select onChange={clearGitSecret}>
               <Select.Option value="git">Git仓库</Select.Option>
               <Select.Option value="single_file">单文件</Select.Option>
             </Select>
@@ -340,20 +363,68 @@ const Subscriptions: React.FC = () => {
             <Input placeholder="Git仓库地址或单文件URL" />
           </FormItem>
           <FormItem shouldUpdate noStyle>
-            {(values) => values.subscription_type === 'single_file' ? (
-              <FormItem label="保存路径（可选）" field="save_path" extra="留空时自动使用订阅地址中的文件名">
-                <Input placeholder="留空自动使用地址中的文件名，例如：example.py" />
-              </FormItem>
-            ) : (
-              <>
-                <FormItem label="分支" field="branch" rules={[{ required: true, message: '请输入分支名' }]}>
-                  <Input placeholder="main" />
-                </FormItem>
-                <FormItem label="自动解析依赖" field="auto_resolve_dependencies" triggerPropName="checked" extra="拉取后解析 package.json 或 requirements.txt，并自动添加不存在的依赖">
-                  <Switch />
-                </FormItem>
-              </>
-            )}
+            {(values: Partial<CreateSubscription>) => {
+              if (values.subscription_type === 'single_file') {
+                return (
+                  <FormItem label="保存路径（可选）" field="save_path" extra="留空时自动使用订阅地址中的文件名">
+                    <Input placeholder="留空自动使用地址中的文件名，例如：example.py" />
+                  </FormItem>
+                );
+              }
+
+              const method = values.git_auth_method ?? 'none';
+              const canKeepSecret = editingSubscription?.subscription_type === 'git'
+                && editingSubscription.git_auth_method === method
+                && editingSubscription.url.trim() === values.url?.trim();
+              const secretLabel = method === 'ssh' ? 'SSH 私钥' : method === 'token' ? '访问 Token' : '密码';
+              const secretPlaceholder = canKeepSecret ? '留空保留已保存的凭据' : `请输入${secretLabel}`;
+
+              return (
+                <>
+                  <FormItem label="分支" field="branch" rules={[{ required: true, message: '请输入分支名' }]}>
+                    <Input placeholder="main" />
+                  </FormItem>
+                  <FormItem label="认证方式" field="git_auth_method">
+                    <Select onChange={clearGitSecret}>
+                      <Select.Option value="none">无需认证</Select.Option>
+                      <Select.Option value="password">用户名与密码</Select.Option>
+                      <Select.Option value="token">Token</Select.Option>
+                      <Select.Option value="ssh">SSH 私钥</Select.Option>
+                    </Select>
+                  </FormItem>
+                  {(method === 'password' || method === 'token') && (
+                    <FormItem
+                      label={method === 'token' ? '用户名（可选）' : '用户名'}
+                      field="git_username"
+                      rules={method === 'password' ? [{ required: true, message: '请输入用户名' }] : []}
+                      extra={method === 'token' ? '默认使用 oauth2；若 Git 服务要求特定用户名，请在此填写' : undefined}
+                    >
+                      <Input autoComplete="off" />
+                    </FormItem>
+                  )}
+                  {method !== 'none' && (
+                    <FormItem
+                      key={method}
+                      label={secretLabel}
+                      field="git_secret"
+                      rules={canKeepSecret ? [] : [{ required: true, message: `请输入${secretLabel}` }]}
+                      extra={method === 'ssh'
+                        ? '请粘贴无口令的部署私钥。首次连接会自动记录主机密钥，密钥变更时拒绝拉取'
+                        : '支持 HTTP 和 HTTPS；HTTP 不加密凭据。请勿将凭据填在仓库地址中'}
+                    >
+                      {method === 'ssh' ? (
+                        <Input.TextArea placeholder={secretPlaceholder} autoSize={{ minRows: 4, maxRows: 8 }} autoComplete="off" spellCheck={false} />
+                      ) : (
+                        <Input.Password placeholder={secretPlaceholder} autoComplete="new-password" />
+                      )}
+                    </FormItem>
+                  )}
+                  <FormItem label="自动解析依赖" field="auto_resolve_dependencies" triggerPropName="checked" extra="拉取后解析 package.json 或 requirements.txt，并自动添加不存在的依赖">
+                    <Switch />
+                  </FormItem>
+                </>
+              );
+            }}
           </FormItem>
           <FormItem label="定时规则" field="schedule" rules={[{ required: true, message: '请输入定时规则' }]}>
             <Input placeholder="0 0 * * * (每天0点)" />

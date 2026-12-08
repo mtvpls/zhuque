@@ -174,6 +174,9 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool> {
             subscription_type TEXT NOT NULL DEFAULT 'git',
             branch TEXT NOT NULL DEFAULT 'main',
             save_path TEXT,
+            git_auth_method TEXT NOT NULL DEFAULT 'none',
+            git_username TEXT,
+            git_secret TEXT,
             auto_resolve_dependencies BOOLEAN NOT NULL DEFAULT 0,
             schedule TEXT NOT NULL,
             enabled BOOLEAN NOT NULL DEFAULT 1,
@@ -193,18 +196,24 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool> {
         .await?;
 
     // 订阅字段迁移：兼容已有数据库
-    sqlx::query("ALTER TABLE subscriptions ADD COLUMN subscription_type TEXT NOT NULL DEFAULT 'git'")
-        .execute(&pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE subscriptions ADD COLUMN save_path TEXT")
-        .execute(&pool)
-        .await
-        .ok();
-    sqlx::query("ALTER TABLE subscriptions ADD COLUMN auto_resolve_dependencies BOOLEAN NOT NULL DEFAULT 0")
-        .execute(&pool)
-        .await
-        .ok();
+    let subscription_columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('subscriptions')")
+            .fetch_all(&pool)
+            .await?;
+    for (name, definition) in [
+        ("subscription_type", "TEXT NOT NULL DEFAULT 'git'"),
+        ("save_path", "TEXT"),
+        ("auto_resolve_dependencies", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("git_auth_method", "TEXT NOT NULL DEFAULT 'none'"),
+        ("git_username", "TEXT"),
+        ("git_secret", "TEXT"),
+    ] {
+        if !subscription_columns.iter().any(|column| column == name) {
+            sqlx::query(&format!("ALTER TABLE subscriptions ADD COLUMN {name} {definition}"))
+                .execute(&pool)
+                .await?;
+        }
+    }
 
     // 创建系统配置表
     sqlx::query(

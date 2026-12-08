@@ -54,6 +54,8 @@ export interface Dependence {
 }
 
 // 订阅类型
+export type GitAuthMethod = 'none' | 'password' | 'token' | 'ssh';
+
 export interface Subscription {
   id: number;
   name: string;
@@ -61,6 +63,8 @@ export interface Subscription {
   subscription_type: 'git' | 'single_file';
   branch: string;
   save_path?: string;
+  git_auth_method: GitAuthMethod;
+  git_username?: string | null;
   auto_resolve_dependencies: boolean;
   schedule: string;
   enabled: boolean;

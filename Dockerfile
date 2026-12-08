@@ -25,6 +25,7 @@ RUN apt-get update \
     python3 \
     python3-pip \
     git \
+    openssh-client \
     unzip \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y nodejs \

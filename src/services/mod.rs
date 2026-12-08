@@ -3,6 +3,7 @@ pub mod config;
 pub mod dependence;
 pub mod env;
 pub mod executor;
+mod git_subscription;
 pub mod log;
 pub mod login_log;
 pub mod notification;
