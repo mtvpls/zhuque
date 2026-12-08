@@ -1,3 +1,4 @@
+use super::cron_schedule::parse_cron_schedule;
 use crate::models::AutoBackupConfig;
 use crate::services::{ConfigService, S3Client, WebDavClient};
 use anyhow::Result;
@@ -5,16 +6,6 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::sync::RwLock;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{error, info};
-
-/// 标准化cron表达式：如果是5字段格式，自动补充秒字段
-fn normalize_cron_expr(expr: &str) -> String {
-    let parts: Vec<&str> = expr.trim().split_whitespace().collect();
-    if parts.len() == 5 {
-        format!("0 {}", expr)
-    } else {
-        expr.to_string()
-    }
-}
 
 pub struct BackupScheduler {
     scheduler: JobScheduler,
@@ -69,21 +60,24 @@ impl BackupScheduler {
             return Ok(());
         }
 
-        let cron_expr = normalize_cron_expr(&backup_config.cron);
         let cron_for_log = backup_config.cron.clone();
 
-        match Job::new_async_tz(cron_expr.as_str(), chrono::Local, move |_uuid, _l| {
-            let config = backup_config.clone();
+        let job = parse_cron_schedule(&backup_config.cron).and_then(|schedule| {
+            Job::new_async_tz(schedule, chrono::Local, move |_uuid, _l| {
+                let config = backup_config.clone();
 
-            Box::pin(async move {
-                info!("Running scheduled backup...");
-                if let Err(e) = Self::perform_backup(&config).await {
-                    error!("Failed to perform scheduled backup: {}", e);
-                } else {
-                    info!("Scheduled backup completed successfully");
-                }
+                Box::pin(async move {
+                    info!("Running scheduled backup...");
+                    if let Err(err) = Self::perform_backup(&config).await {
+                        error!("Failed to perform scheduled backup: {}", err);
+                    } else {
+                        info!("Scheduled backup completed successfully");
+                    }
+                })
             })
-        }) {
+            .map_err(Into::into)
+        });
+        match job {
             Ok(job) => {
                 match self.scheduler.add(job).await {
                     Ok(id) => {

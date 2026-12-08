@@ -1,20 +1,10 @@
+use super::cron_schedule::parse_cron_schedule;
 use crate::services::SubscriptionService;
 use anyhow::Result;
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{error, info};
-
-/// 标准化cron表达式：如果是5字段格式，自动补充秒字段
-fn normalize_cron_expr(expr: &str) -> String {
-    let parts: Vec<&str> = expr.trim().split_whitespace().collect();
-    if parts.len() == 5 {
-        format!("0 {}", expr)
-    } else {
-        expr.to_string()
-    }
-}
 
 pub struct SubscriptionScheduler {
     scheduler: JobScheduler,
@@ -57,19 +47,22 @@ impl SubscriptionScheduler {
         for sub in subscriptions {
             let sub_id = sub.id;
             let sub_name = sub.name.clone();
-            let cron_expr = normalize_cron_expr(&sub.schedule);
             let service = self.subscription_service.clone();
 
-            match Job::new_async_tz(cron_expr.as_str(), chrono::Local, move |_uuid, _l| {
-                let service = service.clone();
-                let name = sub_name.clone();
-                Box::pin(async move {
-                    info!("Running scheduled subscription: {}", name);
-                    if let Err(e) = service.run(sub_id).await {
-                        error!("Failed to run subscription {}: {}", name, e);
-                    }
+            let job = parse_cron_schedule(&sub.schedule).and_then(|schedule| {
+                Job::new_async_tz(schedule, chrono::Local, move |_uuid, _l| {
+                    let service = service.clone();
+                    let name = sub_name.clone();
+                    Box::pin(async move {
+                        info!("Running scheduled subscription: {}", name);
+                        if let Err(err) = service.run(sub_id).await {
+                            error!("Failed to run subscription {}: {}", name, err);
+                        }
+                    })
                 })
-            }) {
+                .map_err(Into::into)
+            });
+            match job {
                 Ok(job) => {
                     match self.scheduler.add(job).await {
                         Ok(job_id) => {

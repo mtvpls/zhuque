@@ -74,34 +74,28 @@ type StartupSupplementCronSummary =
   | { status: 'invalid' }
   | { status: 'none' };
 
-const parseCronField = (field: string, min: number, max: number, names?: Record<string, number>): Set<number> | null => {
+const parseCronField = (
+  field: string, min: number, max: number, names?: Record<string, number>, isWeekday = false,
+): Set<number> | null => {
   const values = new Set<number>();
+  const ordinal = (value: string) => names?.[value] ?? (/^\d+$/.test(value) ? Number(value) : NaN);
   for (const rawPart of field.toUpperCase().split(',')) {
-    const [rawBase, rawStep] = rawPart.split('/');
-    const step = rawStep ? Number(rawStep) : 1;
-    if (!Number.isInteger(step) || step < 1) return null;
+    const [base, rawStep, extraStep] = rawPart.split('/');
+    const step = rawStep === undefined ? 1 : /^\d+$/.test(rawStep) ? Number(rawStep) : NaN;
+    if (extraStep !== undefined || !Number.isInteger(step) || step < 1 || step > 0xffff_ffff) return null;
 
-    let base = rawBase;
     let start = min;
     let end = max;
-    if (base !== '*') {
-      if (base.includes('-')) {
-        const [rawStart, rawEnd] = base.split('-');
-        const parsedStart = names?.[rawStart] ?? Number(rawStart);
-        const parsedEnd = names?.[rawEnd] ?? Number(rawEnd);
-        if (!Number.isInteger(parsedStart) || !Number.isInteger(parsedEnd)) return null;
-        start = parsedStart;
-        end = parsedEnd;
-      } else {
-        const value = names?.[base] ?? Number(base);
-        if (!Number.isInteger(value)) return null;
-        start = value;
-        end = value;
-      }
+    if (base !== '*' && !(isWeekday && base === '?')) {
+      const [rawStart, rawEnd, extraBound] = base.split('-');
+      if (extraBound !== undefined) return null;
+      start = ordinal(rawStart);
+      end = rawEnd === undefined ? (rawStep === undefined ? start : max) : ordinal(rawEnd);
     }
 
-    if (start < min || end > max || start > end) return null;
-    for (let value = start; value <= end; value += step) values.add(value);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < min || end > max || start > end) return null;
+    if (isWeekday && end === 7) values.add(0);
+    for (let value = start; value <= end; value += step) values.add(isWeekday ? value % 7 : value);
   }
   return values;
 };
@@ -113,7 +107,10 @@ const getStartupSupplementCronSummary = (cron: unknown): StartupSupplementCronSu
   }
 
   const monthNames = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 };
-  const dayNames = { SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 };
+  const dayNames = {
+    SUN: 0, SUNDAY: 0, MON: 1, MONDAY: 1, TUE: 2, TUES: 2, TUESDAY: 2, WED: 3, WEDNESDAY: 3,
+    THU: 4, THURS: 4, THURSDAY: 4, FRI: 5, FRIDAY: 5, SAT: 6, SATURDAY: 6,
+  };
   const today = new Date();
   let occurrenceCount = 0;
 
@@ -126,14 +123,12 @@ const getStartupSupplementCronSummary = (cron: unknown): StartupSupplementCronSu
     const seconds = parseCronField(secondField, 0, 59);
     const minutes = parseCronField(minuteField, 0, 59);
     const hours = parseCronField(hourField, 0, 23);
-    const daysOfMonth = parseCronField(dayOfMonthField, 1, 31);
+    const daysOfMonth = parseCronField(dayOfMonthField.replace(/\?/g, '*'), 1, 31);
     const months = parseCronField(monthField, 1, 12, monthNames);
-    const daysOfWeek = parseCronField(dayOfWeekField, 0, 7, dayNames);
+    const daysOfWeek = parseCronField(dayOfWeekField, 0, 7, dayNames, true);
     if (!seconds || !minutes || !hours || !daysOfMonth || !months || !daysOfWeek) return { status: 'invalid' };
 
-    const cronDayOfWeek = today.getDay();
-    const normalizedDaysOfWeek = new Set([...daysOfWeek].map(day => day === 7 ? 0 : day));
-    if (!months.has(today.getMonth() + 1) || !daysOfMonth.has(today.getDate()) || !normalizedDaysOfWeek.has(cronDayOfWeek)) continue;
+    if (!months.has(today.getMonth() + 1) || !daysOfMonth.has(today.getDate()) || !daysOfWeek.has(today.getDay())) continue;
 
     occurrenceCount += hours.size * minutes.size * seconds.size;
     if (occurrenceCount > 1) return { status: 'valid', occurrenceCount };

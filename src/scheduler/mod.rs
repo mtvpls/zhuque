@@ -1,28 +1,25 @@
 mod subscription_scheduler;
 mod backup_scheduler;
+mod cron_schedule;
 
 pub use subscription_scheduler::SubscriptionScheduler;
 pub use backup_scheduler::BackupScheduler;
 
+use self::cron_schedule::parse_cron_schedule;
 use crate::services::{Executor, LogService, TaskService};
 use anyhow::Result;
 use chrono::{DateTime, Local, TimeZone, Utc};
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tracing::{error, info};
 
-/// 标准化cron表达式：如果是5字段格式，自动补充秒字段
-fn normalize_cron_expr(expr: &str) -> String {
-    let parts: Vec<&str> = expr.trim().split_whitespace().collect();
-    if parts.len() == 5 {
-        // 5字段格式（分 时 日 月 周），补充秒字段
-        format!("0 {}", expr)
-    } else {
-        // 已经是6字段或其他格式，保持原样
-        expr.to_string()
-    }
+fn next_execution(expressions: &[String]) -> Option<DateTime<Local>> {
+    expressions
+        .iter()
+        .filter_map(|expr| parse_cron_schedule(expr).ok())
+        .filter_map(|schedule| schedule.upcoming(Local).next())
+        .min()
 }
 
 fn today_single_execution(task: &crate::models::Task, now: DateTime<Local>) -> Option<DateTime<Local>> {
@@ -35,8 +32,7 @@ fn today_single_execution(task: &crate::models::Task, now: DateTime<Local>) -> O
     let mut execution_count = 0;
 
     for cron_expr in &task.cron {
-        let normalized = normalize_cron_expr(cron_expr);
-        let schedule = cron::Schedule::from_str(&normalized).ok()?;
+        let schedule = parse_cron_schedule(cron_expr).ok()?;
         for occurrence in schedule.after(&cursor).take(2) {
             let occurrence_date = occurrence.date_naive();
             if occurrence_date > today {
@@ -158,16 +154,13 @@ impl Scheduler {
 
         // 为每个 cron 表达式创建一个 Job
         for (idx, cron_expr) in task.cron.iter().enumerate() {
-            // 兼容5字段cron表达式：如果只有5个字段，自动在前面补0（秒）
-            let normalized_cron = normalize_cron_expr(cron_expr);
-            let cron_expr = &normalized_cron;
+            let schedule = parse_cron_schedule(cron_expr)?;
             let task_service = self.task_service.clone();
             let log_service = self.log_service.clone();
             let executor = self.executor.clone();
             let task_clone = task.clone();
-            let _cron_expr_clone = cron_expr.clone();
 
-            let job = Job::new_async_tz(cron_expr.as_str(), chrono::Local, move |_uuid, _l| {
+            let job = Job::new_async_tz(schedule, chrono::Local, move |_uuid, _l| {
                 let task = task_clone.clone();
                 let task_service = task_service.clone();
                 let log_service = log_service.clone();
@@ -204,11 +197,7 @@ impl Scheduler {
                     }
 
                     // 更新下次执行时间（使用所有 cron 表达式中最早的时间）
-                    if let Some(next) = task.cron.iter()
-                        .map(|c| normalize_cron_expr(c))
-                        .filter_map(|c| cron::Schedule::from_str(&c).ok())
-                        .filter_map(|s| s.upcoming(chrono::Local).next())
-                        .min() {
+                    if let Some(next) = next_execution(&task.cron) {
                         let _ = task_service.update_next_run_at(task.id, next.with_timezone(&chrono::Utc)).await;
                     }
 
@@ -225,11 +214,7 @@ impl Scheduler {
         }
 
         // 计算并更新下次执行时间（使用所有 cron 表达式中最早的时间）
-        if let Some(next) = task.cron.iter()
-            .map(|c| normalize_cron_expr(c))
-            .filter_map(|c| cron::Schedule::from_str(&c).ok())
-            .filter_map(|s| s.upcoming(chrono::Local).next())
-            .min() {
+        if let Some(next) = next_execution(&task.cron) {
             let _ = self.task_service.update_next_run_at(task_id, next.with_timezone(&chrono::Utc)).await;
         }
 
